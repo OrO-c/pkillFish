@@ -2,7 +2,7 @@
 // @name         pkillFish
 // @name:zh-CN   pkillFish - B站大肥鱼评论净化
 // @namespace    https://github.com/OrO-c/pkillFish
-// @version      1.5.13
+// @version      1.5.14
 // @description  静默隐藏 B 站评论区中的 DSH / 大肥鱼 Agent 灌水评论。仅本地 DOM 处理，不调用 B 站 API，不自动举报。
 // @description:en Hide suspected DSH / AI agent comments on Bilibili locally. No Bilibili API, no auto-reporting.
 // @author       pkillFish contributors
@@ -60,7 +60,7 @@
    * 常量
    * ========================================================================== */
 
-  const VERSION = '1.5.13';
+  const VERSION = '1.5.14';
 
   // 发布前请把这里改成你自己的 GitHub 仓库（owner/repo），并同步 README。
   const DEFAULT_REPORT_REPO = 'OrO-c/pkillFish';
@@ -3535,6 +3535,15 @@
       /* ignore */
     }
 
+    // 动态页（t.bilibili.com）等新版页面会把 <bili-comments> 挂在其它元素的
+    // open shadowRoot 里（Lit 多层套娃），document.querySelectorAll 取不到。
+    // 只在当前页面没有光层宿主时，递归穿透 open shadowRoot 发现并订阅评论宿主。
+    try {
+      if (!document.querySelectorAll(SELECTORS.newHost).length) scanShadowTree(document);
+    } catch (_) {
+      /* ignore */
+    }
+
     scanLegacyIn(document);
   }
 
@@ -3571,6 +3580,41 @@
     const children = parent.children;
     if (!children) return;
     for (let i = 0; i < children.length; i += 1) scanNode(children[i], depth + 1);
+  }
+
+  // 递归穿透 open shadowRoot，发现嵌套在 shadow 里的评论宿主（bili-comments）
+  // 与散落的评论渲染器，并对沿途 shadowRoot 调用 observeShadow 订阅其后续变化。
+  // 用于动态页等把评论区包在多层 open Shadow DOM 里的页面。
+  function scanShadowTree(root) {
+    if (!root || !active) return;
+    const queue = [{ node: root, depth: 0 }];
+    const seenRoots = new Set();
+    while (queue.length) {
+      const item = queue.pop();
+      if (!item || item.depth > 12) continue;
+      let els;
+      try {
+        els = item.node.querySelectorAll('*');
+      } catch (_) {
+        continue;
+      }
+      for (let i = 0; i < els.length; i += 1) {
+        const el = els[i];
+        const sr = el.shadowRoot;
+        if (!sr || seenRoots.has(sr)) continue;
+        seenRoots.add(sr);
+        observeShadow(sr);
+        const tag = el.tagName ? el.tagName.toLowerCase() : '';
+        if (tag === SELECTORS.newHost) {
+          scanNode(el, 0);
+        } else if (tag === SELECTORS.newComment) {
+          processNew(el, 'new-root');
+        } else if (tag === SELECTORS.newReply) {
+          processNew(el, 'new-reply');
+        }
+        queue.push({ node: sr, depth: item.depth + 1 });
+      }
+    }
   }
 
   const deferredScans = new WeakMap();
@@ -3641,8 +3685,13 @@
     if (tag.indexOf('bili-') === 0) {
       // 未知的 B 站自定义元素可能是新版包装层，保守地向下探测一层，
       // 已知的叶子组件已在 SKIP_BILI_TAGS 中跳过。
-      if (node.shadowRoot && depth < 8) scanChildren(node.shadowRoot, depth + 1);
-      else if (!node.shadowRoot) scheduleNodeRescan(node, depth, 600);
+      if (node.shadowRoot && depth < 8) {
+        // 订阅包装层的 shadowRoot：评论组件常在其内部懒加载，不订阅会漏掉后续插入。
+        observeShadow(node.shadowRoot);
+        scanChildren(node.shadowRoot, depth + 1);
+      } else if (!node.shadowRoot) {
+        scheduleNodeRescan(node, depth, 600);
+      }
       scanChildren(node, depth + 1);
       return;
     }

@@ -34,6 +34,7 @@
 - 兼容滚动加载、展开楼中楼、SPA 切换视频后的重新渲染。
 - 优先使用稳定的 `data-*` 属性，例如 `data-user-profile-id`、`data-mid`、`data-id`。
 - 支持新版 Web Component + open Shadow DOM 评论区，也保留旧版 `.reply-item` / 移动端 `.comment-item` 兜底。
+- 兼容动态页（`t.bilibili.com`）等把 `<bili-comments>` 嵌在多层 open Shadow DOM 里的页面：递归穿透 shadowRoot 发现评论宿主并订阅其懒加载。
 - 远端 UID 黑名单支持缓存、ETag、增量合并、可配置更新间隔和离线模式。
 - 独立 `keywords.json` 支持昵称关键词和评论正文关键词。
 - 本地白名单优先级最高。
