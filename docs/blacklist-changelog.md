@@ -314,3 +314,7 @@ _尚无变更。_
 - 新增 UID 3747571927354752（Issue [#81](https://github.com/OrO-c/pkillFish/issues/81)）：批量可疑评论（5 条 · 分片 1/2）
 - 新增 UID 417875569（Issue [#81](https://github.com/OrO-c/pkillFish/issues/81)）：批量可疑评论（5 条 · 分片 1/2）
 - 新增 UID 6471714（Issue [#81](https://github.com/OrO-c/pkillFish/issues/81)）：批量可疑评论（5 条 · 分片 1/2）
+- 新增 UID 3546941468182800（Issue [#80](https://github.com/OrO-c/pkillFish/issues/80)）：批量可疑评论（4 条 · 分片 2/2）
+- 新增 UID 3546574682589576（Issue [#80](https://github.com/OrO-c/pkillFish/issues/80)）：批量可疑评论（4 条 · 分片 2/2）
+- 新增 UID 3493256715307500（Issue [#80](https://github.com/OrO-c/pkillFish/issues/80)）：批量可疑评论（4 条 · 分片 2/2）
+- 新增 UID 3690998815262975（Issue [#80](https://github.com/OrO-c/pkillFish/issues/80)）：批量可疑评论（4 条 · 分片 2/2）
