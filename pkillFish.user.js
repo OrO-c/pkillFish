@@ -2,7 +2,7 @@
 // @name         pkillFish
 // @name:zh-CN   pkillFish - B站大肥鱼评论净化
 // @namespace    https://github.com/OrO-c/pkillFish
-// @version      1.5.12
+// @version      1.5.14
 // @description  静默隐藏 B 站评论区中的 DSH / 大肥鱼 Agent 灌水评论。仅本地 DOM 处理，不调用 B 站 API，不自动举报。
 // @description:en Hide suspected DSH / AI agent comments on Bilibili locally. No Bilibili API, no auto-reporting.
 // @author       pkillFish contributors
@@ -60,7 +60,7 @@
    * 常量
    * ========================================================================== */
 
-  const VERSION = '1.5.12';
+  const VERSION = '1.5.14';
 
   // 发布前请把这里改成你自己的 GitHub 仓库（owner/repo），并同步 README。
   const DEFAULT_REPORT_REPO = 'OrO-c/pkillFish';
@@ -112,6 +112,7 @@
     mlModelUrl: '',
     offline: false,
     reportEnabled: true,
+    reportDisplayMode: 'inline',
     privilegedReport: false,
     debug: false,
     reportRepo: DEFAULT_REPORT_REPO,
@@ -826,6 +827,10 @@
     for (let i = 0; i < boolKeys.length; i += 1) {
       const k = boolKeys[i];
       if (typeof input[k] === 'boolean') out[k] = input[k];
+    }
+
+    if (input.reportDisplayMode === 'menu' || input.reportDisplayMode === 'inline') {
+      out.reportDisplayMode = input.reportDisplayMode;
     }
 
     const repo = cleanText(input.reportRepo, 140, false);
@@ -3009,7 +3014,110 @@
     }
   }
 
+  // 在 Shadow DOM 中递归查找选择器命中的元素（B 站新版评论区是 Lit 多层套娃）。
+  function deepQuerySelector(root, selector) {
+    if (!root) return null;
+    let hit = null;
+    try {
+      hit = root.querySelector(selector);
+    } catch (_) {
+      hit = null;
+    }
+    if (hit) return hit;
+    const children = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (let i = 0; i < children.length; i += 1) {
+      const sr = children[i].shadowRoot;
+      if (!sr) continue;
+      hit = deepQuerySelector(sr, selector);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  // 找到某条评论“⋯”更多菜单里的 <li> 列表容器（新版 bili-comment-menu > #options；旧版 .opera-list）。
+  function findReportMenuList(candidate) {
+    if (candidate.kind === 'new-root' || candidate.kind === 'new-reply') {
+      const actions = candidate.el.shadowRoot
+        ? candidate.el.shadowRoot.querySelector('bili-comment-action-buttons-renderer')
+        : null;
+      if (!actions) return null;
+      const menuHost = deepQuerySelector(actions.shadowRoot || actions, 'bili-comment-menu');
+      if (!menuHost || !menuHost.shadowRoot) return null;
+      const list = deepQuerySelector(menuHost.shadowRoot, '#options');
+      return list ? { list: list, menuHost: menuHost } : null;
+    }
+    const legacyList =
+      candidate.el.querySelector('.opera-list ul') || candidate.el.querySelector('.opera-list');
+    return legacyList ? { list: legacyList, menuHost: null } : null;
+  }
+
+  function buildReportMenuEntry(candidate, menuHost) {
+    const item = document.createElement('li');
+    item.setAttribute('data-pf-report', '1');
+    item.textContent = '上报可疑鱼';
+    item.title = '加入左下角待上报面板，稍后批量提交';
+    item.style.cssText = 'cursor:pointer;';
+    item.addEventListener('click', function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      enqueueReport(candidate);
+      // 关闭 B 站自带的“更多”浮层（新版用 CSS 变量控制显隐，旧版直接隐藏列表）。
+      try {
+        if (menuHost) menuHost.style.setProperty('--bili-comment-menu-display', null);
+        else {
+          const opera = item.closest('.opera-list');
+          if (opera) opera.style.display = 'none';
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    });
+    return item;
+  }
+
+  // 把上报入口收进评论的三点菜单；返回 'ok' 表示已处理，'retry' 表示菜单还没渲染出来。
+  function tryInjectMenuReport(candidate) {
+    const found = findReportMenuList(candidate);
+    if (!found) return 'retry';
+    const list = found.list;
+    try {
+      if (list.querySelector && list.querySelector('[data-pf-report]')) return 'ok';
+    } catch (_) {
+      /* ignore */
+    }
+    const item = buildReportMenuEntry(candidate, found.menuHost);
+    list.appendChild(item);
+    reportButtons.add(item);
+    candidate.reportBtn = item;
+    return 'ok';
+  }
+
   function injectReportButton(candidate) {
+    if (!settings.reportEnabled || !candidate || !candidate.el || candidate.hidden) return;
+    if (!candidate.el.isConnected) return;
+    if (reportHosts.has(candidate.el)) return;
+
+    if (settings.reportDisplayMode === 'menu') {
+      const result = tryInjectMenuReport(candidate);
+      if (result === 'ok') {
+        reportHosts.add(candidate.el);
+        return;
+      }
+      // 菜单可能由 Lit 延迟渲染；短时重试后仍找不到就退回行内按钮，保证功能不丢失。
+      const attempts = injectionRetry.get(candidate.el) || 0;
+      if (result === 'retry' && attempts < 5) {
+        injectionRetry.set(candidate.el, attempts + 1);
+        setTimeout(function () {
+          if (active && candidate.el && candidate.el.isConnected) injectReportButton(candidate);
+        }, 700);
+        return;
+      }
+    }
+
+    injectInlineReportButton(candidate);
+  }
+
+  function injectInlineReportButton(candidate) {
     if (!settings.reportEnabled || !candidate || !candidate.el || candidate.hidden) return;
     if (!candidate.el.isConnected) return;
     if (reportHosts.has(candidate.el)) return;
@@ -3427,6 +3535,15 @@
       /* ignore */
     }
 
+    // 动态页（t.bilibili.com）等新版页面会把 <bili-comments> 挂在其它元素的
+    // open shadowRoot 里（Lit 多层套娃），document.querySelectorAll 取不到。
+    // 只在当前页面没有光层宿主时，递归穿透 open shadowRoot 发现并订阅评论宿主。
+    try {
+      if (!document.querySelectorAll(SELECTORS.newHost).length) scanShadowTree(document);
+    } catch (_) {
+      /* ignore */
+    }
+
     scanLegacyIn(document);
   }
 
@@ -3463,6 +3580,41 @@
     const children = parent.children;
     if (!children) return;
     for (let i = 0; i < children.length; i += 1) scanNode(children[i], depth + 1);
+  }
+
+  // 递归穿透 open shadowRoot，发现嵌套在 shadow 里的评论宿主（bili-comments）
+  // 与散落的评论渲染器，并对沿途 shadowRoot 调用 observeShadow 订阅其后续变化。
+  // 用于动态页等把评论区包在多层 open Shadow DOM 里的页面。
+  function scanShadowTree(root) {
+    if (!root || !active) return;
+    const queue = [{ node: root, depth: 0 }];
+    const seenRoots = new Set();
+    while (queue.length) {
+      const item = queue.pop();
+      if (!item || item.depth > 12) continue;
+      let els;
+      try {
+        els = item.node.querySelectorAll('*');
+      } catch (_) {
+        continue;
+      }
+      for (let i = 0; i < els.length; i += 1) {
+        const el = els[i];
+        const sr = el.shadowRoot;
+        if (!sr || seenRoots.has(sr)) continue;
+        seenRoots.add(sr);
+        observeShadow(sr);
+        const tag = el.tagName ? el.tagName.toLowerCase() : '';
+        if (tag === SELECTORS.newHost) {
+          scanNode(el, 0);
+        } else if (tag === SELECTORS.newComment) {
+          processNew(el, 'new-root');
+        } else if (tag === SELECTORS.newReply) {
+          processNew(el, 'new-reply');
+        }
+        queue.push({ node: sr, depth: item.depth + 1 });
+      }
+    }
   }
 
   const deferredScans = new WeakMap();
@@ -3533,8 +3685,13 @@
     if (tag.indexOf('bili-') === 0) {
       // 未知的 B 站自定义元素可能是新版包装层，保守地向下探测一层，
       // 已知的叶子组件已在 SKIP_BILI_TAGS 中跳过。
-      if (node.shadowRoot && depth < 8) scanChildren(node.shadowRoot, depth + 1);
-      else if (!node.shadowRoot) scheduleNodeRescan(node, depth, 600);
+      if (node.shadowRoot && depth < 8) {
+        // 订阅包装层的 shadowRoot：评论组件常在其内部懒加载，不订阅会漏掉后续插入。
+        observeShadow(node.shadowRoot);
+        scanChildren(node.shadowRoot, depth + 1);
+      } else if (!node.shadowRoot) {
+        scheduleNodeRescan(node, depth, 600);
+      }
       scanChildren(node, depth + 1);
       return;
     }
@@ -4202,6 +4359,10 @@
       flex: 1; min-width: 0; border: 1px solid #cfcfcf; background: #fff;
       color: #111; padding: 3px 5px; font: inherit; border-radius: 2px;
     }
+    .pf-row select {
+      flex: 1; min-width: 0; border: 1px solid #cfcfcf; background: #fff;
+      color: #111; padding: 3px 5px; font: inherit; border-radius: 2px;
+    }
     .pf-check { display: flex; align-items: center; gap: 8px; margin: 7px 0; cursor: pointer; }
     .pf-check input { margin: 0; }
     .pf-btn {
@@ -4372,6 +4533,14 @@
           <label class="pf-check"><input type="checkbox" id="pf-keyword-block"> 启用独立关键词屏蔽（keywords.json）</label>
           <label class="pf-check"><input type="checkbox" id="pf-offline"> 离线模式（不拉取远端黑名单）</label>
           <label class="pf-check"><input type="checkbox" id="pf-report"> 显示“上报可疑鱼”按钮</label>
+          <div class="pf-row">
+            <label for="pf-report-mode">上报入口位置</label>
+            <select id="pf-report-mode">
+              <option value="inline">跟随评论操作栏（始终显示）</option>
+              <option value="menu">收进「⋯」更多菜单（与举报/拉黑并列）</option>
+            </select>
+          </div>
+          <div class="pf-note">选择“收进更多菜单”后，“上报可疑鱼”会和举报/拉黑一起放进评论右下角的三点菜单；某条评论找不到菜单时会自动回退为始终显示。</div>
           <label class="pf-check"><input type="checkbox" id="pf-privileged-report"> 具有合并权限的报告（强制刷新并复制 JSON）</label>
           <label class="pf-check"><input type="checkbox" id="pf-debug"> 调试日志（仅输出到控制台）</label>
           <label class="pf-check"><input type="checkbox" id="pf-model"> 启用本地轻量模型钩子</label>
@@ -4568,6 +4737,7 @@
       keywordBlock: shadow.querySelector('#pf-keyword-block'),
       offline: shadow.querySelector('#pf-offline'),
       report: shadow.querySelector('#pf-report'),
+      reportMode: shadow.querySelector('#pf-report-mode'),
       privilegedReport: shadow.querySelector('#pf-privileged-report'),
       debug: shadow.querySelector('#pf-debug'),
       model: shadow.querySelector('#pf-model'),
@@ -4643,6 +4813,7 @@
       ui.keywordBlock,
       ui.offline,
       ui.report,
+      ui.reportMode,
       ui.debug,
       ui.model
     ];
@@ -4931,6 +5102,7 @@
     ui.keywordBlock.checked = !!settings.keywordBlockEnabled;
     ui.offline.checked = !!settings.offline;
     ui.report.checked = !!settings.reportEnabled;
+    if (ui.reportMode) ui.reportMode.value = settings.reportDisplayMode === 'menu' ? 'menu' : 'inline';
     ui.privilegedReport.checked = !!settings.privilegedReport;
     ui.debug.checked = !!settings.debug;
     ui.model.checked = !!settings.enableLocalModel;
@@ -4974,6 +5146,7 @@
   function applyForm(rerender) {
     if (!state) return;
     const previousReport = settings.reportEnabled;
+    const previousReportMode = settings.reportDisplayMode;
     const previousEnabled = settings.enabled;
     const previousMlEnabled = settings.mlEnabled;
     const previousMlOnlyBadge = settings.mlOnlyBadge;
@@ -4987,6 +5160,7 @@
     settings.keywordBlockEnabled = !!ui.keywordBlock.checked;
     settings.offline = !!ui.offline.checked;
     settings.reportEnabled = !!ui.report.checked;
+    settings.reportDisplayMode = ui.reportMode && ui.reportMode.value === 'menu' ? 'menu' : 'inline';
     settings.privilegedReport = !!ui.privilegedReport.checked;
     settings.debug = !!ui.debug.checked;
     settings.enableLocalModel = !!ui.model.checked;
@@ -5044,6 +5218,10 @@
     if (previousReport !== settings.reportEnabled) {
       if (settings.reportEnabled) injectAllReportButtons();
       else removeReportButtons();
+    } else if (previousReportMode !== settings.reportDisplayMode) {
+      // 上报入口位置改变：先清掉旧的（行内按钮或菜单项），再按新模式重建。
+      removeReportButtons();
+      if (settings.reportEnabled) injectAllReportButtons();
     }
 
     if (!settings.mlEnabled && mlModel) {
@@ -5094,8 +5272,8 @@
     rebuildWhitelistSets();
     saveState(true);
     renderSettings();
+    removeReportButtons();
     if (settings.reportEnabled) injectAllReportButtons();
-    else removeReportButtons();
     rescanCandidates();
     refreshUI();
     setNotice('已恢复默认设置。');
